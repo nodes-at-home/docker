@@ -6,6 +6,7 @@ This project provides a local OpenAI-compatible gateway with automatic routing f
 - `coder` -> `qwen2.5-coder` / Qwen2.5-Coder-14B-Instruct-NVFP4 (`http://thor:8001/v1`)
 - `qwen3.8` -> Qwen3.8-27B-NVFP4 (`http://thor:8003/v1`)
 - `nemotron35` -> NVIDIA Nemotron 3.5 Lightning 30B-A3B-NVFP4 (`http://thor:8004/v1`)
+- `qwen3.8-flash-next` -> local-inference-lab/Qwen3.8-Flash-Next-NVFP4 (`http://vllm_qwen3.8-flash-next:8000/v1`, internal Compose network)
 - `classifier` -> `qwen3-routing-classifier` / kaitchup/Qwen3-1.7B-NVFP4 (`http://thor:8002/v1`)
 
 Architecture:
@@ -15,7 +16,7 @@ Open-WebUI -> LiteLLM Router (FastAPI + LiteLLM) -> local vLLM model endpoints
 ## Features
 
 - OpenAI-compatible endpoint: `POST /v1/chat/completions`
-- Model groups: `general`, `coder`, `qwen3.8`, `nemotron35`
+- Model groups: `general`, `coder`, `qwen3.8`, `nemotron35`, `qwen3.8-flash-next`
 - Rule-based routing by coding keywords
 - Optional LLM classifier routing (`ENABLE_LLM_ROUTER=true`)
 - Explicit model routing for every exposed model and upstream alias
@@ -84,14 +85,27 @@ If another client should call through this gateway, use it exactly like an OpenA
 Routing precedence is:
 
 1. Explicit `model` value `classify` forces the LLM classifier
-2. Explicit `model` value (`general`, `coder`, `qwen3.8`, `nemotron35`, or an upstream alias)
+2. Explicit `model` value (`general`, `coder`, `qwen3.8`, `nemotron35`, `qwen3.8-flash-next`, or an upstream alias)
 3. Coding keyword match when `ENABLE_RULE_ROUTER=true`
 4. LLM classifier when `ENABLE_LLM_ROUTER=true`
 5. General model as the default
 
 In Hermes, select the OpenAI-compatible model `classify` when you want the
 router to decide between the general and coder backends. Select `general`,
-`coder`, `qwen3.8`, or `nemotron35` to force a direct mode.
+`coder`, `qwen3.8`, `nemotron35`, or `qwen3.8-flash-next` to force a direct mode.
+
+### Qwen3.8 Flash Next
+
+Select `qwen3.8-flash-next` in the client to use this backend explicitly.
+The upstream model name is `Qwen3.8-Flash-Next` (matching vLLM's
+`--served-model-name`). The main Compose service sets
+`QWEN38_FLASH_NEXT_MODEL`, `QWEN38_FLASH_NEXT_API_BASE`, and
+`QWEN38_FLASH_NEXT_API_KEY`; these can be overridden in the environment.
+
+This adds a direct model without changing automatic routing or fallbacks.
+The model appears in `/v1/models` even when its backend is stopped; requests
+require the backend to be running. Apply the new environment variables by
+recreating the router when ready. Configuring the model does not start it.
 
 ## Disable Legacy Model Aliases
 
@@ -105,7 +119,7 @@ EXPOSE_CODER=false
 EXPOSE_CLASSIFIER=false
 ```
 
-The direct models `qwen3.8` and `nemotron35` remain available.
+The direct models `qwen3.8`, `nemotron35`, and `qwen3.8-flash-next` remain available.
 
 The configured fallback `coder -> general` is used only when the selected coder
 upstream request fails. It does not override explicit model selection.

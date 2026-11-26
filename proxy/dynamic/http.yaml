@@ -49,6 +49,18 @@ http:
             tls:
                 options: intermediate
 
+        qwen38-flash-next-metrics:
+            entryPoints:
+              - 'web_secure'
+            rule: '( Host(`{{ env "PARENT_HOSTNAME" }}`) ) && PathPrefix(`/qwen38-flash-next/metrics`)'
+            middlewares:
+              - qwen38-flash-next-strip-prefix
+              - pokemonnet
+              # - hsts-header
+            service: qwen38-flash-next-metrics
+            tls:
+                options: intermediate
+
         whoami:
             entryPoints:
               - 'web_secure'
@@ -117,6 +129,10 @@ http:
             stripPrefix:
                 prefixes:
                   - '/qwen38'
+        qwen38-flash-next-strip-prefix:
+            stripPrefix:
+                prefixes:
+                  - '/qwen38-flash-next'
         nemotron35-strip-prefix:
             stripPrefix:
                 prefixes:
@@ -131,6 +147,10 @@ http:
             loadBalancer:
                 servers:
                   - url: 'http://vllm_qwen38_27b:8000'
+        qwen38-flash-next-metrics:
+            loadBalancer:
+                servers:
+                  - url: 'http://vllm_qwen38-flash-next:8000'
         nemotron35-metrics:
             loadBalancer:
                 servers:

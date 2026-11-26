@@ -15,6 +15,10 @@ model_groups:
     model: "openai/nemotron35"
     api_base: "${NEMOTRON35_API_BASE}"
     api_key: "${NEMOTRON35_API_KEY}"
+  qwen3.8-flash-next:
+    model: "${QWEN38_FLASH_NEXT_MODEL}"
+    api_base: "${QWEN38_FLASH_NEXT_API_BASE}"
+    api_key: "${QWEN38_FLASH_NEXT_API_KEY}"
 
 classifier:
   model: "openai/qwen3-routing-classifier"

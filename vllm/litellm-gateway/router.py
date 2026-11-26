@@ -77,6 +77,10 @@ class RouterError(Exception):
     pass
 
 
+class ContextWindowError(RouterError):
+    pass
+
+
 AUDIT_SENSITIVE_KEYS = {
     "api_key",
     "authorization",
@@ -402,6 +406,17 @@ async def invoke_upstream(model_group: str, payload: dict[str, Any]) -> Any:
     )
 
 
+def clean_upstream_error_message(exc: Exception) -> str:
+    text = str(exc)
+    for prefix in (
+        "litellm.ContextWindowExceededError: ",
+        "litellm.BadRequestError: ",
+        "OpenAIException - ",
+    ):
+        text = text.removeprefix(prefix)
+    return text.strip()
+
+
 async def invoke_with_fallback(primary_group: str, payload: dict[str, Any]) -> tuple[Any, str, str]:
     fallback_group = settings.fallbacks.get(primary_group, primary_group)
     chain = [primary_group]
@@ -417,6 +432,10 @@ async def invoke_with_fallback(primary_group: str, payload: dict[str, Any]) -> t
         except Exception as exc:
             last_error = exc
             log_event("upstream_error", attempted_group=group, error=str(exc))
+            # A prompt that exceeds the context window will not fit any other
+            # upstream either; retrying on the fallback group only wastes time.
+            if isinstance(exc, litellm.ContextWindowExceededError):
+                raise ContextWindowError(clean_upstream_error_message(exc)) from exc
 
     raise RouterError(f"All upstream attempts failed: {last_error}")
 
@@ -669,6 +688,40 @@ async def chat_completions(request: Request) -> Any:
 
     except HTTPException:
         raise
+
+    except ContextWindowError as exc:
+        status_code = "413"
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=selected_group).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=selected_group, status_code=status_code).observe(
+            max(time.perf_counter() - started, 0.0)
+        )
+        log_event(
+            "request_context_window_exceeded",
+            request_id=request_id,
+            model_group=selected_group,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error=str(exc),
+        )
+        audit_event(
+            "request_failed",
+            request_id=request_id,
+            model_group=selected_group,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            status_code=413,
+            error=str(exc),
+        )
+        return JSONResponse(
+            status_code=413,
+            content={
+                "error": {
+                    "message": f"Context window exceeded: {exc}",
+                    "type": "context_window_error",
+                    "code": "context_window_exceeded",
+                }
+            },
+        )
 
     except Exception as exc:
         status_code = "502"

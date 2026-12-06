@@ -43,6 +43,7 @@ class RouterSettings:
     app_port: int
     log_level: str
     request_timeout_sec: int
+    stream_request_timeout_sec: int
     enable_rule_router: bool
     enable_llm_router: bool
     classifier_prompt: str
@@ -181,6 +182,7 @@ def load_config() -> RouterSettings:
         app_port=int(os.getenv("APP_PORT", "4000")),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         request_timeout_sec=int(os.getenv("REQUEST_TIMEOUT_SEC", "180")),
+        stream_request_timeout_sec=int(os.getenv("STREAM_REQUEST_TIMEOUT_SEC", "1800")),
         enable_rule_router=parse_bool(os.getenv("ENABLE_RULE_ROUTER", "true"), True),
         enable_llm_router=parse_bool(
             os.getenv("ENABLE_LLM_ROUTER", raw.get("routing", {}).get("enable_llm_router", "false")),
@@ -397,11 +399,18 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 async def invoke_upstream(model_group: str, payload: dict[str, Any]) -> Any:
     target = settings.model_groups[model_group]
     MODEL_USAGE_TOTAL.labels(model_group=model_group).inc()
+    # Streaming requests (e.g. Zed context compaction) can keep the upstream socket
+    # silent for many minutes during prefill on large prompts; they need a dedicated,
+    # much longer read timeout than quick non-streaming calls.
+    if payload.get("stream"):
+        timeout = settings.stream_request_timeout_sec
+    else:
+        timeout = settings.request_timeout_sec
     return await acompletion(
         model=target.model,
         api_base=target.api_base,
         api_key=target.api_key,
-        timeout=settings.request_timeout_sec,
+        timeout=timeout,
         **payload,
     )
 

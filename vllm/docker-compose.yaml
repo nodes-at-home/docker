@@ -181,51 +181,6 @@ services:
         networks:
           - backbone
 
-    ### Dedicated routing classifier
-    ### https://huggingface.co/kaitchup/Qwen3-1.7B-NVFP4
-    vllm_routing_classifier:
-        image: vllm/vllm-openai:v0.27.1-aarch64-ubuntu2404
-        container_name: vllm_routing_classifier
-        restart: unless-stopped
-        pull_policy: always
-        environment:
-          - TZ=Europe/Berlin
-          - HF_TOKEN=${HF_TOKEN}
-        labels:
-          - "traefik.enable=false"
-        volumes:
-          - ~/docker/vllm/models:/root/.cache/huggingface
-          - ~/docker/vllm/cache/routing_classifier:/root/.cache/vllm
-        shm_size: '8gb'
-        ports:
-          - 8002:8002
-        healthcheck:
-            test: ["CMD-SHELL", "python3 -c \"import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8002/v1/models', timeout=5)); sys.exit(0 if isinstance(d, dict) and 'data' in d else 1)\" >/dev/null 2>&1 || exit 1"]
-            interval: 20s
-            timeout: 5s
-            retries: 10
-            start_period: 10m
-        entrypoint: ["bash", "-c"]
-        command:
-          - >-
-            exec vllm serve kaitchup/Qwen3-1.7B-NVFP4
-            --served-model-name qwen3-routing-classifier
-            --port 8002
-            --gpu-memory-utilization 0.08
-            --max-model-len 8192
-            --max-num-seqs 2
-            --max-num-batched-tokens 2048
-            --enable-prefix-caching
-            --enable-chunked-prefill
-            --default-chat-template-kwargs '{"enable_thinking": false, "add_generation_prompt": true, "continue_generation": false}'
-            --trust-remote-code
-            --quantization compressed-tensors
-            --dtype auto
-        runtime: nvidia
-        << : *deploy_nvidia
-        networks:
-          - backbone
-
     ### Qwen3.8 dense vision-language model with Unsloth Dynamic NVFP4
     ### Requires vLLM >= 0.25.0 and NVIDIA Blackwell (Jetson AGX Thor)
     ### https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4
@@ -378,6 +333,79 @@ services:
         networks:
           - backbone
 
+    vllm_qwen38-flash-next-mjolnir:
+        image: narandill/mjolnir-vllm:v0.34.0
+        pull_policy: missing
+        container_name: vllm_qwen38-flash-next-mjolnir
+        restart: unless-stopped
+        environment:
+          - TZ=Europe/Berlin
+          - HF_HUB_OFFLINE=1             # Checkpoint liegt vollständig im geteilten HF-Cache (revision-gepinnt)
+          # ── Mjolnir-Switches: .env-Sidecar NVFP4_SFP8 (Rezept N3+C1+C2+C3), Pfade lokal angepasst ──
+          - VLLM_USE_BREAKABLE_CUDAGRAPH=1
+          - VLLM_MARLIN_USE_ATOMIC_ADD=0
+          - MJOLNIR_PLE_DISK_PREFETCH=1
+          - MJOLNIR_PLE_DISK_CACHE_GB=0.5
+          - MJOLNIR_DRAFT_VOCAB=/opt/mjolnir/draft_vocab.json
+          - MJOLNIR_DRAFT_VOCAB_SIZE=65536
+          - QWEN4EXP_DRAFT_HEAD_FP8=1
+          - QWEN4EXP_MTP_DENSE_FP8=1
+          - QWEN4EXP_FP8_FORMAT=fp8_per_block
+          - MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1
+          - QWEN4EXP_LM_HEAD_SCREENED=1
+          - QWEN4EXP_SIDE_FP8=1
+          - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
+          - QWEN4EXP_HC_FP8=1
+          - MJOLNIR_MXFP8_TACTIC=256:8
+        labels:
+          - "traefik.enable=false"
+        volumes:
+          - ~/docker/vllm/models:/root/.cache/huggingface
+          - ~/docker/vllm/cache/qwen38_flash_next_mjolnir:/root/.cache/vllm
+          - ~/docker/vllm/cache/mjolnir_triton:/root/.triton
+          - ./mjolnir_assets:/opt/mjolnir:ro
+        ipc: host
+        shm_size: '16gb'
+        expose:
+          - "8000"
+        healthcheck:
+            test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+            interval: 20s
+            timeout: 10s
+            retries: 10
+            start_period: 25m
+        entrypoint: ["bash", "-c"]
+        command:
+          - >-
+            exec vllm serve /root/.cache/huggingface/hub/models--local-inference-lab--Qwen3.8-Flash-Next-NVFP4/snapshots/vllm-0340-patched
+            --served-model-name Qwen3.8-Flash-Next
+            --port 8000
+            --reasoning-parser qwen3
+            --enable-auto-tool-choice
+            --tool-call-parser qwen3_xml
+            --language-model-only
+            --dtype bfloat16
+            --gpu-memory-utilization 0.85
+            --max-model-len 262144
+            --max-num-seqs 8
+            --max-num-batched-tokens 16384
+            --kv-cache-dtype fp8_e4m3
+            --mamba-cache-dtype bfloat16
+            --mamba-ssm-cache-dtype bfloat16
+            --performance-mode throughput
+            --optimization-level 3
+            --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_num_of_warmups":5}'
+            --async-scheduling
+            --disable-flashinfer-autotune
+            --enable-chunked-prefill
+            --enable-prefix-caching
+            --engram-config '{"disk_offload": true}'
+            --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+        runtime: nvidia
+        << : *deploy_nvidia
+        networks:
+          - backbone
+
     litellm_router:
         image: python:3.12-slim
         container_name: litellm_router
@@ -391,39 +419,13 @@ services:
           - LITELLM_CONFIG_PATH=/app/litellm_config.yaml
           - REQUEST_TIMEOUT_SEC=${REQUEST_TIMEOUT_SEC:-180}
           - STREAM_REQUEST_TIMEOUT_SEC=${STREAM_REQUEST_TIMEOUT_SEC:-1800}
-          - ENABLE_RULE_ROUTER=${ENABLE_RULE_ROUTER:-true}
-          - ENABLE_LLM_ROUTER=${ENABLE_LLM_ROUTER:-true}
-          - ROUTER_CLASSIFIER_MAX_TOKENS=${ROUTER_CLASSIFIER_MAX_TOKENS:-8}
-          - ROUTER_CLASSIFIER_TEMPERATURE=${ROUTER_CLASSIFIER_TEMPERATURE:-0}
-          - CLASSIFIER_MODEL=${CLASSIFIER_MODEL:-openai/qwen3-routing-classifier}
-          - CLASSIFIER_API_BASE=${CLASSIFIER_API_BASE:-http://vllm_routing_classifier:8002/v1}
-          - CLASSIFIER_API_KEY=${CLASSIFIER_API_KEY:-sk-local}
+          - QWEN38_FLASH_NEXT_MODEL=${QWEN38_FLASH_NEXT_MODEL:-openai/Qwen3.8-Flash-Next}
+          - QWEN38_FLASH_NEXT_API_BASE=${QWEN38_FLASH_NEXT_API_BASE:-http://vllm_qwen38-flash-next-mjolnir:8000/v1}
+          - QWEN38_FLASH_NEXT_API_KEY=${QWEN38_FLASH_NEXT_API_KEY:-sk-local}
           - LLM_AUDIT_LOG=${LLM_AUDIT_LOG:-true}
           - LLM_AUDIT_LOG_PATH=${LLM_AUDIT_LOG_PATH:-/app/logs/llm-requests.jsonl}
           - LLM_AUDIT_LOG_MAX_CHARS=${LLM_AUDIT_LOG_MAX_CHARS:-100000}
           - LLM_AUDIT_LOG_MAX_BYTES=${LLM_AUDIT_LOG_MAX_BYTES:-52428800}
-          - GENERAL_MODEL=${GENERAL_MODEL:-openai/qwen3.6}
-          - GENERAL_API_BASE=${GENERAL_API_BASE:-http://vllm_qwen36_27b:8000/v1}
-          - GENERAL_API_KEY=${GENERAL_API_KEY:-sk-local}
-          - CODER_MODEL=${CODER_MODEL:-openai/qwen2.5-coder}
-          - CODER_API_BASE=${CODER_API_BASE:-http://vllm_qwen25_14b_coder:8001/v1}
-          - CODER_API_KEY=${CODER_API_KEY:-sk-local}
-          - QWEN38_MODEL=${QWEN38_MODEL:-openai/qwen3.8}
-          - QWEN38_API_BASE=${QWEN38_API_BASE:-http://vllm_qwen38_27b:8000/v1}
-          - QWEN38_API_KEY=${QWEN38_API_KEY:-sk-local}
-          - QWEN38_FLASH_NEXT_MODEL=${QWEN38_FLASH_NEXT_MODEL:-openai/Qwen3.8-Flash-Next}
-          - QWEN38_FLASH_NEXT_API_BASE=${QWEN38_FLASH_NEXT_API_BASE:-http://vllm_qwen38-flash-next:8000/v1}
-          - QWEN38_FLASH_NEXT_API_KEY=${QWEN38_FLASH_NEXT_API_KEY:-sk-local}
-          - NEMOTRON35_MODEL=${NEMOTRON35_MODEL:-openai/nemotron35}
-          - NEMOTRON35_API_BASE=${NEMOTRON35_API_BASE:-http://vllm_nemotron35:8000/v1}
-          - NEMOTRON35_API_KEY=${NEMOTRON35_API_KEY:-sk-local}
-          - EXPOSED_GENERAL_NAME=${EXPOSED_GENERAL_NAME:-general}
-          - EXPOSED_CODER_NAME=${EXPOSED_CODER_NAME:-coder}
-          - EXPOSED_CLASSIFIER_NAME=${EXPOSED_CLASSIFIER_NAME:-classify}
-          - EXPOSE_GENERAL=${EXPOSE_GENERAL:-false}
-          - EXPOSE_CODER=${EXPOSE_CODER:-false}
-          - EXPOSE_CLASSIFIER=${EXPOSE_CLASSIFIER:-false}
-          - ROUTER_KEYWORDS=${ROUTER_KEYWORDS:-}
         labels:
           - "traefik.enable=true"
           - "traefik.http.routers.dontuse.entrypoints=dontuse"
@@ -442,7 +444,7 @@ services:
           - proxy
           - backbone
         healthcheck:
-          test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/healthz', timeout=5)\""]
+          test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/readyz', timeout=5)\""]
           interval: 20s
           timeout: 5s
           retries: 5

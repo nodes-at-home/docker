@@ -25,30 +25,6 @@ http:
             tls:
                 options: intermediate
 
-        qwen38-metrics:
-            entryPoints:
-              - 'web_secure'
-            rule: '( Host(`{{ env "PARENT_HOSTNAME" }}`) ) && PathPrefix(`/qwen38/metrics`)'
-            middlewares:
-              - qwen38-strip-prefix
-              - pokemonnet
-              # - hsts-header
-            service: qwen38-metrics
-            tls:
-                options: intermediate
-
-        nemotron35-metrics:
-            entryPoints:
-              - 'web_secure'
-            rule: '( Host(`{{ env "PARENT_HOSTNAME" }}`) ) && PathPrefix(`/nemotron35/metrics`)'
-            middlewares:
-              - nemotron35-strip-prefix
-              - pokemonnet
-              # - hsts-header
-            service: nemotron35-metrics
-            tls:
-                options: intermediate
-
         qwen38-flash-next-metrics:
             entryPoints:
               - 'web_secure'
@@ -121,37 +97,23 @@ http:
             ipAllowList:
                 sourceRange:
                   # - 0.0.0.0/0         # no restriction (necessary for docker for windows under wsl2)
+                  - 127.0.0.1/32
+                  - 172.19.0.1/32      # docker-proxy (Host-Requests gegen gepublishte Ports, backbone-Gateway)
                   - 192.168.5.0/24
                   - 192.168.10.0/24
                   - 192.168.110.0/24
                   - 192.168.130.0/24
-        qwen38-strip-prefix:
-            stripPrefix:
-                prefixes:
-                  - '/qwen38'
         qwen38-flash-next-strip-prefix:
             stripPrefix:
                 prefixes:
                   - '/qwen38-flash-next'
-        nemotron35-strip-prefix:
-            stripPrefix:
-                prefixes:
-                  - '/nemotron35'
 
     services:
         redirect-all:
             loadBalancer:
                 servers:
                   - url: ''
-        qwen38-metrics:
-            loadBalancer:
-                servers:
-                  - url: 'http://vllm_qwen38_27b:8000'
         qwen38-flash-next-metrics:
             loadBalancer:
                 servers:
-                  - url: 'http://vllm_qwen38-flash-next:8000'
-        nemotron35-metrics:
-            loadBalancer:
-                servers:
-                  - url: 'http://vllm_nemotron35:8000'
+                  - url: 'http://vllm_qwen38-flash-next-mjolnir:8000'

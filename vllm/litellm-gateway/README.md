@@ -1,42 +1,34 @@
 # LiteLLM Local AI Gateway (Jetson Thor)
 
-This project provides a local OpenAI-compatible gateway with automatic routing for:
+Dünner OpenAI-kompatibler Single-Model-Proxy vor dem produktiven Modell auf dem Jetson AGX Thor:
 
-- `general` -> `qwen3.6` / Qwen3.6-35B-A3B-NVFP4 (`http://thor:8000/v1`)
-- `coder` -> `qwen2.5-coder` / Qwen2.5-Coder-14B-Instruct-NVFP4 (`http://thor:8001/v1`)
-- `qwen3.8` -> Qwen3.8-27B-NVFP4 (`http://thor:8003/v1`)
-- `nemotron35` -> NVIDIA Nemotron 3.5 Lightning 30B-A3B-NVFP4 (`http://thor:8004/v1`)
-- `qwen3.8-flash-next` -> local-inference-lab/Qwen3.8-Flash-Next-NVFP4 (`http://vllm_qwen3.8-flash-next:8000/v1`, internal Compose network)
-- `classifier` -> `qwen3-routing-classifier` / kaitchup/Qwen3-1.7B-NVFP4 (`http://thor:8002/v1`)
+- `qwen3.8-flash-next` -> local-inference-lab/Qwen3.8-Flash-Next-NVFP4 (`http://vllm_qwen38-flash-next-mjolnir:8000/v1`, internal Compose network)
 
 Architecture:
 
-Open-WebUI -> LiteLLM Router (FastAPI + LiteLLM) -> local vLLM model endpoints
+Open-WebUI / Zed / Hermes -> LiteLLM Router (FastAPI + LiteLLM) -> local vLLM endpoint
 
 ## Features
 
 - OpenAI-compatible endpoint: `POST /v1/chat/completions`
-- Model groups: `general`, `coder`, `qwen3.8`, `nemotron35`, `qwen3.8-flash-next`
-- Rule-based routing by coding keywords
-- Optional LLM classifier routing (`ENABLE_LLM_ROUTER=true`)
-- Explicit model routing for every exposed model and upstream alias
-- `classify` mode to force model-based routing from Hermes or another client
-- Dedicated Qwen3 1.7B NVFP4 classifier for model-based routing
-- Fallback chain:
-  - `coder -> general`
-  - `general -> general`
+- Ein produktives Modell; jeder angefragte Modellname (`auto`, `general`, `coder`,
+  alte Namen, …) wird auf das Flash-Next-Upstream geroutet. Clients müssen den
+  exakten `--served-model-name` also nicht kennen.
+- `/v1/models` liefert den kanonischen Namen `qwen3.8-flash-next`.
+- Context-Window-Fehler des Upstreams werden als HTTP 413 (statt 502) zurückgegeben.
 - Structured JSON logs
 - Full request/response audit log in JSONL format (`/app/logs/llm-requests.jsonl`)
 - Prometheus metrics endpoint: `GET /metrics`
-- Health checks: `GET /healthz`, `GET /readyz`
+- Health checks: `GET /healthz` (Liveness), `GET /readyz` (prüft das Upstream-`/v1/models`)
 
 ## Files
 
-- `docker-compose.yml`
 - `litellm_config.yaml`
 - `router.py`
 - `requirements.txt`
 - `.env.example`
+
+Der zugehörige Service `litellm_router` lebt in `vllm/docker-compose.yaml`.
 
 ## Startanleitung
 
@@ -48,16 +40,18 @@ cp .env.example .env
 
 2. Adjust values in `.env` if needed.
 
-3. Start the gateway:
+3. Start the gateway (Docker-Host, `~/docker/docker`):
 
 ```bash
-docker compose up -d
+./up.sh vllm
+# or: docker compose up -d litellm_router
 ```
 
 4. Verify:
 
 ```bash
 curl -s http://127.0.0.1:4000/healthz
+curl -s http://127.0.0.1:4000/readyz | jq
 curl -s http://127.0.0.1:4000/v1/models | jq
 ```
 
@@ -82,47 +76,17 @@ If another client should call through this gateway, use it exactly like an OpenA
 - `POST /v1/chat/completions`
 - `GET /v1/models`
 
-Routing precedence is:
+The `model` field is free-form: `qwen3.8-flash-next` is the canonical name, anything
+else (including `auto` or removed legacy names like `general`/`coder`) is routed to the
+same upstream. The routing strategy is recorded in logs, audit records and the
+`routing_decisions_total` metric (`strategy` label: `explicit`, `alias` or `default`).
 
-1. Explicit `model` value `classify` forces the LLM classifier
-2. Explicit `model` value (`general`, `coder`, `qwen3.8`, `nemotron35`, `qwen3.8-flash-next`, or an upstream alias)
-3. Coding keyword match when `ENABLE_RULE_ROUTER=true`
-4. LLM classifier when `ENABLE_LLM_ROUTER=true`
-5. General model as the default
+## Configuration
 
-In Hermes, select the OpenAI-compatible model `classify` when you want the
-router to decide between the general and coder backends. Select `general`,
-`coder`, `qwen3.8`, `nemotron35`, or `qwen3.8-flash-next` to force a direct mode.
-
-### Qwen3.8 Flash Next
-
-Select `qwen3.8-flash-next` in the client to use this backend explicitly.
-The upstream model name is `Qwen3.8-Flash-Next` (matching vLLM's
-`--served-model-name`). The main Compose service sets
-`QWEN38_FLASH_NEXT_MODEL`, `QWEN38_FLASH_NEXT_API_BASE`, and
-`QWEN38_FLASH_NEXT_API_KEY`; these can be overridden in the environment.
-
-This adds a direct model without changing automatic routing or fallbacks.
-The model appears in `/v1/models` even when its backend is stopped; requests
-require the backend to be running. Apply the new environment variables by
-recreating the router when ready. Configuring the model does not start it.
-
-## Disable Legacy Model Aliases
-
-The automatic router continues to use `general` and `coder` internally. To
-remove those aliases, or `classify`, from the public model list and prevent
-explicit selection, set the respective environment variables to `false`:
-
-```bash
-EXPOSE_GENERAL=false
-EXPOSE_CODER=false
-EXPOSE_CLASSIFIER=false
-```
-
-The direct models `qwen3.8`, `nemotron35`, and `qwen3.8-flash-next` remain available.
-
-The configured fallback `coder -> general` is used only when the selected coder
-upstream request fails. It does not override explicit model selection.
+`litellm_config.yaml` defines exactly one entry under `model_groups`. Values are resolved
+from the environment first (`QWEN38_FLASH_NEXT_MODEL`, `QWEN38_FLASH_NEXT_API_BASE`,
+`QWEN38_FLASH_NEXT_API_KEY`), so the Compose service can override them without editing
+the YAML.
 
 ## LLM audit log
 
@@ -139,7 +103,7 @@ prompts and responses should not be persisted.
 Inspect recent records with:
 
 ```bash
-jq . ~/docker/litellm-router/logs/llm-requests.jsonl
+jq . ~/docker/vllm/litellm-gateway/logs/llm-requests.jsonl
 ```
 
 ## Prometheus Integration
@@ -168,11 +132,13 @@ scrape_configs:
 ## Health Checks
 
 - Liveness: `GET /healthz`
-- Readiness: `GET /readyz`
+- Readiness: `GET /readyz` — returns 503 while the flash-next backend is not up
+  (the Compose healthcheck uses this endpoint, so the router shows `unhealthy`
+  as long as the model container is still loading).
 
 ## Beispiel-curl-Aufrufe
 
-### 1) General request
+### 1) Free-form model name
 
 ```bash
 curl -sS http://127.0.0.1:4000/v1/chat/completions \
@@ -188,29 +154,19 @@ curl -sS http://127.0.0.1:4000/v1/chat/completions \
   }' | jq
 ```
 
-### 2) Coding request (rule-based -> coder)
+### 2) Canonical model name
 
 ```bash
 curl -sS http://127.0.0.1:4000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "auto",
-    "messages": [
-      {"role": "user", "content": "Schreibe ein Python Skript fuer Docker Log Parsing."}
-    ],
-    "max_tokens": 256,
-    "temperature": 0,
-    "chat_template_kwargs": {"enable_thinking": false}
+    "model": "qwen3.8-flash-next",
+    "messages": [{"role": "user", "content": "Nenne drei Debugging Tipps."}],
+    "max_tokens": 256
   }' | jq
 ```
 
-### 3) Enable optional LLM router
-
-```bash
-ENABLE_LLM_ROUTER=true docker compose up -d
-```
-
-### 4) Streaming request
+### 3) Streaming request
 
 ```bash
 curl -N http://127.0.0.1:4000/v1/chat/completions \
@@ -225,6 +181,10 @@ curl -N http://127.0.0.1:4000/v1/chat/completions \
 
 ## Notes for Jetson AGX Thor
 
-- Keep model servers local (`thor:8000` and `thor:8001`).
+- Keep the model server local; the gateway reaches it over the internal `backbone` network.
 - For normal UI flows, disable thinking in requests to avoid long reasoning traces.
-- Fallback is automatic when coder endpoint is unavailable.
+- The dedicated routing classifier (`vllm_routing_classifier`) and the legacy model
+  groups (`general`, `coder`, `qwen3.8`, `nemotron35`) were removed from the gateway, so
+  no classifier endpoint competes with the production model for unified memory. The
+  other `vllm_*` services remain in the Compose file for experiments but are not
+  referenced by the gateway.

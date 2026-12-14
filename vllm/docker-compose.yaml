@@ -1,5 +1,6 @@
 ###
 ### junand 10.10.2025
+###
 
 x-deploy_nvidia: &deploy_nvidia
     deploy:
@@ -20,72 +21,21 @@ networks:
     external: true
 
 ### https://www.jetson-ai-lab.com/models
-### https://www.jetson-ai-lab.com/tutorials/genai-on-jetson-llms-vlms
-
 ### https://docs.vllm.ai/en/stable/deployment/docker
-### https://catalog.ngc.nvidia.com/orgs/nvidia/-/containers/vllm
-### https://docs.nvidia.com/deeplearning/frameworks/vllm-release-notes
-
-### https://github.com/orgs/NVIDIA-AI-IOT/packages
+### Mjolnir-Fork (vLLM 0.34.0, Thor-Patches): narandill/mjolnir-vllm
 
 services:
 
-    ### https://www.jetson-ai-lab.com/models/qwen3-8-flash-next/
+    ### Qwen3.8-Flash-Next-NVFP4 auf Mjolnir-Basis: Vision-Tower + MTP-Spec (2) + Tool-Calling + Reasoning-Parser.
     vllm_qwen38-flash-next:
-        image: ghcr.io/nvidia-ai-iot/vllm:qwen3.8-next-jetson-thor
-        container_name: vllm_qwen38-flash-next
-        restart: unless-stopped
-        pull_policy: always
-        environment:
-          - TZ=Europe/Berlin
-          - HF_TOKEN=${HF_TOKEN}
-        labels:
-          - "traefik.enable=false"
-        volumes:
-          - ~/docker/vllm/models:/root/.cache/huggingface
-          - ~/docker/vllm/cache/qwen38_flash_next:/root/.cache/vllm
-        ipc: host
-        expose:
-          - "8000"
-        healthcheck:
-            test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
-            interval: 20s
-            timeout: 10s
-            retries: 10
-            start_period: 20m
-        entrypoint: ["bash", "-c"]
-            # --gpu-memory-utilization 0.93
-            # --max-num-batched-tokens 16384
-        command:
-          - >-
-            exec vllm serve local-inference-lab/Qwen3.8-Flash-Next-NVFP4
-            --revision ada4da32a583a78aa47299f45a70603c950490b8
-            --served-model-name Qwen3.8-Flash-Next
-            --port 8000
-            --reasoning-parser qwen3
-            --max-num-seqs 4
-            --enable-chunked-prefill
-            --enable-prefix-caching
-            --kv-cache-memory=10526428672
-            --mamba-ssm-cache-dtype bfloat16
-            --enable-auto-tool-choice
-            --tool-call-parser qwen3_xml
-            --hf-overrides '{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}'
-            --speculative-config '{"method":"mtp","num_speculative_tokens":3,"model":"/opt/qwen38-mtp-model"}'
-        runtime: nvidia
-        << : *deploy_nvidia
-        networks:
-          - backbone
-
-    vllm_qwen38-flash-next-mjolnir:
         image: narandill/mjolnir-vllm:v0.34.0
         pull_policy: missing
-        container_name: vllm_qwen38-flash-next-mjolnir
+        container_name: vllm_qwen38-flash-next
         restart: unless-stopped
         environment:
           - TZ=Europe/Berlin
           - HF_HUB_OFFLINE=1             # Checkpoint liegt vollständig im geteilten HF-Cache (revision-gepinnt)
-          # ── Mjolnir-Switches: .env-Sidecar NVFP4_SFP8 (Rezept N3+C1+C2+C3), Pfade lokal angepasst ──
+          # ── Mjolnir-Switches: NVFP4-Rezept N3+C1+C2+C3 ──
           - VLLM_USE_BREAKABLE_CUDAGRAPH=1
           - VLLM_MARLIN_USE_ATOMIC_ADD=0
           - MJOLNIR_PLE_DISK_PREFETCH=1
@@ -101,12 +51,13 @@ services:
           - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
           - QWEN4EXP_HC_FP8=1
           - MJOLNIR_MXFP8_TACTIC=256:8
+          - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
         labels:
           - "traefik.enable=false"
         volumes:
           - ~/docker/vllm/models:/root/.cache/huggingface
-          - ~/docker/vllm/cache/qwen38_flash_next_mjolnir:/root/.cache/vllm
-          - ~/docker/vllm/cache/mjolnir_triton:/root/.triton
+          - ~/docker/vllm/cache/qwen38_flash_next_mjolnir_vision:/root/.cache/vllm
+          - ~/docker/vllm/cache/mjolnir_triton_vision:/root/.triton
           - ./mjolnir_assets:/opt/mjolnir:ro
         ipc: host
         shm_size: '16gb'
@@ -117,7 +68,7 @@ services:
             interval: 20s
             timeout: 10s
             retries: 10
-            start_period: 25m
+            start_period: 40m            # Erster Start compiliert in frische Triton-Caches -> deutlich länger
         entrypoint: ["bash", "-c"]
         command:
           - >-
@@ -127,7 +78,8 @@ services:
             --reasoning-parser qwen3
             --enable-auto-tool-choice
             --tool-call-parser qwen3_xml
-            --language-model-only
+            --limit-mm-per-prompt '{"image": 2}'
+            --mm-processor-kwargs '{"max_pixels": 1003520}'
             --dtype bfloat16
             --gpu-memory-utilization 0.85
             --max-model-len 262144
@@ -164,7 +116,7 @@ services:
           - REQUEST_TIMEOUT_SEC=${REQUEST_TIMEOUT_SEC:-180}
           - STREAM_REQUEST_TIMEOUT_SEC=${STREAM_REQUEST_TIMEOUT_SEC:-1800}
           - QWEN38_FLASH_NEXT_MODEL=${QWEN38_FLASH_NEXT_MODEL:-openai/Qwen3.8-Flash-Next}
-          - QWEN38_FLASH_NEXT_API_BASE=${QWEN38_FLASH_NEXT_API_BASE:-http://vllm_qwen38-flash-next-mjolnir:8000/v1}
+          - QWEN38_FLASH_NEXT_API_BASE=${QWEN38_FLASH_NEXT_API_BASE:-http://vllm_qwen38-flash-next:8000/v1}
           - QWEN38_FLASH_NEXT_API_KEY=${QWEN38_FLASH_NEXT_API_KEY:-sk-local}
           - LLM_AUDIT_LOG=${LLM_AUDIT_LOG:-true}
           - LLM_AUDIT_LOG_PATH=${LLM_AUDIT_LOG_PATH:-/app/logs/llm-requests.jsonl}
@@ -193,6 +145,3 @@ services:
           timeout: 5s
           retries: 5
           start_period: 30s
-
-    ### https://huggingface.co/nvidia/MiniMax-M3-NVFP4
-    ### https://huggingface.co/s-batman/Ornith-1.0-35B-NVFP4-MTP-GGUF

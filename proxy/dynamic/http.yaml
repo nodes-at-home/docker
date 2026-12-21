@@ -116,4 +116,4 @@ http:
         qwen38-flash-next-metrics:
             loadBalancer:
                 servers:
-                  - url: 'http://vllm_qwen38-flash-next:8000'
+                  - url: 'http://vllm_qwen38-flash-next-nvidia:8000'

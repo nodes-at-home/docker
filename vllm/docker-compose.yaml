@@ -102,6 +102,162 @@ services:
         networks:
           - backbone
 
+    ### NVIDIA-Originalcheckpunkt fc694b54 (mjolnir-Referenzprofil NVFP4_SFP8):
+    ### config.json bringt model_type=qwen4_exp nativ mit -> kein Handpatch, keine hf_overrides.
+    ### Integritaet am 20.12. verifiziert: 13/13 LFS sha256==HF-Oid, 12/12 Nicht-LFS==CDN.
+    ### Pilot: restart:"no" (darf nach Reboot nicht ungefragt die GPU belegen), eigene Compile-Caches,
+    ### bewusst NICHT die mjolnir-Benchmarkwerte 1 Sequence/0.78/MTP3/language-model-only,
+    ### sondern die prod-Flags (8 Sequenzen, 0.85, MTP2, Vision an) fuer einen fairen Vergleich.
+    vllm_qwen38-flash-next-nvidia:
+        image: narandill/mjolnir-vllm:v0.34.0
+        pull_policy: missing
+        container_name: vllm_qwen38-flash-next-nvidia
+        restart: "no"
+        environment:
+          - TZ=Europe/Berlin
+          - HF_HUB_OFFLINE=1             # Checkpoint liegt vollstaendig und verifiziert im geteilten HF-Cache
+          # ── Mjolnir-Switches: NVFP4-Rezept N3+C1+C2+C3 (identisch zum prod-Dienst) ──
+          - VLLM_USE_BREAKABLE_CUDAGRAPH=1
+          - VLLM_MARLIN_USE_ATOMIC_ADD=0
+          - MJOLNIR_PLE_DISK_PREFETCH=1
+          - MJOLNIR_PLE_DISK_CACHE_GB=0.5
+          - MJOLNIR_DRAFT_VOCAB=/opt/mjolnir/draft_vocab.json
+          - MJOLNIR_DRAFT_VOCAB_SIZE=65536
+          - QWEN4EXP_DRAFT_HEAD_FP8=1
+          - QWEN4EXP_MTP_DENSE_FP8=1
+          - QWEN4EXP_FP8_FORMAT=fp8_per_block
+          - MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1
+          - QWEN4EXP_LM_HEAD_SCREENED=1
+          - QWEN4EXP_SIDE_FP8=1
+          - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
+          - QWEN4EXP_HC_FP8=1
+          - MJOLNIR_MXFP8_TACTIC=256:8
+          - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
+        labels:
+          - "traefik.enable=false"
+        volumes:
+          - ~/docker/vllm/models:/root/.cache/huggingface
+          - ~/docker/vllm/cache/nvidia_vllm:/root/.cache/vllm
+          - ~/docker/vllm/cache/nvidia_triton:/root/.triton
+          - ./mjolnir_assets:/opt/mjolnir:ro
+        ipc: host
+        shm_size: '16gb'
+        expose:
+          - "8000"
+        healthcheck:
+            test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+            interval: 20s
+            timeout: 10s
+            retries: 10
+            start_period: 40m            # erste Starts compiliert in die frischen Triton-Caches
+        entrypoint: ["bash", "-c"]
+        command:
+          - >-
+            exec vllm serve /root/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54fb0174e0913e6adf86691ef85a4ead47
+            --served-model-name Qwen3.8-Flash-Next
+            --port 8000
+            --reasoning-parser qwen3
+            --enable-auto-tool-choice
+            --tool-call-parser qwen3_xml
+            --limit-mm-per-prompt '{"image": 2}'
+            --mm-processor-kwargs '{"max_pixels": 1003520}'
+            --dtype bfloat16
+            --gpu-memory-utilization 0.85
+            --max-model-len 262144
+            --max-num-seqs 8
+            --max-num-batched-tokens 16384
+            --kv-cache-dtype fp8_e4m3
+            --mamba-cache-dtype bfloat16
+            --mamba-ssm-cache-dtype bfloat16
+            --performance-mode throughput
+            --optimization-level 3
+            --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_num_of_warmups":5}'
+            --async-scheduling
+            --disable-flashinfer-autotune
+            --enable-chunked-prefill
+            --enable-prefix-caching
+            --engram-config '{"disk_offload": true}'
+            --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+        runtime: nvidia
+        << : *deploy_nvidia
+        networks:
+          - backbone
+
+    vllm_qwen38-flash-next-lab5500:
+        image: narandill/mjolnir-vllm:v0.34.0
+        pull_policy: missing
+        container_name: vllm_qwen38-flash-next-lab5500
+        restart: "no"
+        environment:
+          - TZ=Europe/Berlin
+          - HF_HUB_OFFLINE=1             # Checkpoint liegt vollstaendig und verifiziert im geteilten HF-Cache
+          # ── Mjolnir-Switches: NVFP4-Rezept N3+C1+C2+C3 (identisch zum prod-Dienst) ──
+          - VLLM_USE_BREAKABLE_CUDAGRAPH=1
+          - VLLM_MARLIN_USE_ATOMIC_ADD=0
+          - MJOLNIR_PLE_DISK_PREFETCH=1
+          - MJOLNIR_PLE_DISK_CACHE_GB=0.5
+          - MJOLNIR_DRAFT_VOCAB=/opt/mjolnir/draft_vocab.json
+          - MJOLNIR_DRAFT_VOCAB_SIZE=65536
+          - QWEN4EXP_DRAFT_HEAD_FP8=1
+          - QWEN4EXP_MTP_DENSE_FP8=1
+          - QWEN4EXP_FP8_FORMAT=fp8_per_block
+          - MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1
+          - QWEN4EXP_LM_HEAD_SCREENED=1
+          - QWEN4EXP_SIDE_FP8=1
+          - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
+          - QWEN4EXP_HC_FP8=1
+          - MJOLNIR_MXFP8_TACTIC=256:8
+          - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
+        labels:
+          - "traefik.enable=false"
+        volumes:
+          - ~/docker/vllm/models:/root/.cache/huggingface
+          - ~/docker/vllm/cache/lab5500_vllm:/root/.cache/vllm
+          - ~/docker/vllm/cache/lab5500_triton:/root/.triton
+          - ./mjolnir_assets:/opt/mjolnir:ro
+        ipc: host
+        shm_size: '16gb'
+        expose:
+          - "8000"
+        healthcheck:
+            test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+            interval: 20s
+            timeout: 10s
+            retries: 10
+            start_period: 40m            # erste Starts compiliert in die frischen Triton-Caches
+        entrypoint: ["bash", "-c"]
+        command:
+          - >-
+            exec vllm serve /root/.cache/huggingface/hub/models--local-inference-lab--Qwen3.8-Flash-Next-NVFP4/snapshots/b93881268c3243da2e5aa3bada491b5dec5702cf
+            --served-model-name Qwen3.8-Flash-Next
+            --port 8000
+            --reasoning-parser qwen3
+            --enable-auto-tool-choice
+            --tool-call-parser qwen3_xml
+            --limit-mm-per-prompt '{"image": 2}'
+            --mm-processor-kwargs '{"max_pixels": 1003520}'
+            --dtype bfloat16
+            --gpu-memory-utilization 0.85
+            --max-model-len 262144
+            --max-num-seqs 8
+            --max-num-batched-tokens 16384
+            --kv-cache-dtype fp8_e4m3
+            --mamba-cache-dtype bfloat16
+            --mamba-ssm-cache-dtype bfloat16
+            --performance-mode throughput
+            --optimization-level 3
+            --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_num_of_warmups":5}'
+            --async-scheduling
+            --disable-flashinfer-autotune
+            --enable-chunked-prefill
+            --enable-prefix-caching
+            --engram-config '{"disk_offload": true}'
+            --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+        runtime: nvidia
+        << : *deploy_nvidia
+        networks:
+          - backbone
+
     litellm_router:
         image: python:3.12-slim
         container_name: litellm_router

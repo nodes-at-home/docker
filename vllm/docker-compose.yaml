@@ -264,7 +264,6 @@ services:
     ### (*.safetensors im Snapshot-Root). Snapshot "vllm-flat" = Symlinks auf das Original + Index ohne tensors/-Prefix,
     ### der HF-Original-Snapshot bleibt unveraendert.
     # entfernt 21.12.: FlashInfer/Cutlass-MXFP8-Kernel bringt +32 % Prefill und +27 % Decode auf Thor
-    # - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
     vllm_qwen38-flash-next-fp4local:
         image: narandill/mjolnir-vllm:v0.34.0
         pull_policy: missing
@@ -276,19 +275,20 @@ services:
           # ── Mjolnir-Switches: NVFP4-Rezept N3+C1+C2+C3 (identisch zu den drei anderen Diensten) ──
           - VLLM_USE_BREAKABLE_CUDAGRAPH=1
           - VLLM_MARLIN_USE_ATOMIC_ADD=0
-          - MJOLNIR_PLE_DISK_PREFETCH=1
-          - MJOLNIR_PLE_DISK_CACHE_GB=0.5
+          # - MJOLNIR_PLE_DISK_PREFETCH=1
+          # - MJOLNIR_PLE_DISK_CACHE_GB=0.5
           - MJOLNIR_DRAFT_VOCAB=/opt/mjolnir/draft_vocab.json
           - MJOLNIR_DRAFT_VOCAB_SIZE=65536
-          - QWEN4EXP_DRAFT_HEAD_FP8=1
-          - QWEN4EXP_MTP_DENSE_FP8=1
-          - QWEN4EXP_FP8_FORMAT=fp8_per_block
-          - MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1
-          - QWEN4EXP_LM_HEAD_SCREENED=1
-          - QWEN4EXP_SIDE_FP8=1
-          - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
-          - QWEN4EXP_HC_FP8=1
-          - MJOLNIR_MXFP8_TACTIC=256:8
+          # - QWEN4EXP_DRAFT_HEAD_FP8=1
+          # - QWEN4EXP_MTP_DENSE_FP8=1
+          # - QWEN4EXP_FP8_FORMAT=fp8_per_block
+          # - MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1
+          # - QWEN4EXP_LM_HEAD_SCREENED=1
+          # - QWEN4EXP_SIDE_FP8=1
+          # - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
+          # - QWEN4EXP_HC_FP8=1
+          # - MJOLNIR_MXFP8_TACTIC=256:8
+          # - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
         labels:
           - "traefik.enable=false"
         volumes:
@@ -325,11 +325,11 @@ services:
             --kv-cache-dtype fp8_e4m3
             --mamba-cache-dtype bfloat16
             --mamba-ssm-cache-dtype bfloat16
+            --disable-flashinfer-autotune
             --performance-mode throughput
             --optimization-level 3
             --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_num_of_warmups":5}'
             --async-scheduling
-            --disable-flashinfer-autotune
             --enable-chunked-prefill
             --enable-prefix-caching
             --engram-config '{"disk_offload": true}'

@@ -258,9 +258,13 @@ services:
         networks:
           - backbone
 
+    # https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local
+    # https://www.jetson-ai-lab.com/models/qwen3-8-flash-next/
     ### NVIDIA FP4-Local-Checkpunkt 3c1a551a: Repo legt die 21 Shards unter tensors/ ab, vLLM sucht aber nur flach
     ### (*.safetensors im Snapshot-Root). Snapshot "vllm-flat" = Symlinks auf das Original + Index ohne tensors/-Prefix,
     ### der HF-Original-Snapshot bleibt unveraendert.
+    # entfernt 21.12.: FlashInfer/Cutlass-MXFP8-Kernel bringt +32 % Prefill und +27 % Decode auf Thor
+    # - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
     vllm_qwen38-flash-next-fp4local:
         image: narandill/mjolnir-vllm:v0.34.0
         pull_policy: missing
@@ -285,7 +289,6 @@ services:
           - QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
           - QWEN4EXP_HC_FP8=1
           - MJOLNIR_MXFP8_TACTIC=256:8
-          - VLLM_DISABLED_KERNELS=FlashInferCutlassMxfp8LinearKernel
         labels:
           - "traefik.enable=false"
         volumes:

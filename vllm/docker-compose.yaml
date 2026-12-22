@@ -31,7 +31,7 @@ services:
         image: narandill/mjolnir-vllm:v0.34.0
         pull_policy: missing
         container_name: vllm_qwen38-flash-next
-        restart: unless-stopped
+        restart: no
         environment:
           - TZ=Europe/Berlin
           - HF_HUB_OFFLINE=1             # Checkpoint liegt vollständig im geteilten HF-Cache (revision-gepinnt)
@@ -268,7 +268,7 @@ services:
         image: narandill/mjolnir-vllm:v0.34.0
         pull_policy: missing
         container_name: vllm_qwen38-flash-next-fp4local
-        restart: "no"
+        restart: unless-stopped
         environment:
           - TZ=Europe/Berlin
           - HF_HUB_OFFLINE=1             # Checkpoint liegt vollstaendig und verifiziert im geteilten HF-Cache

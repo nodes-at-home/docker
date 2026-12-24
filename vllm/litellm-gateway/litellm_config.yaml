@@ -1,10 +1,17 @@
-### Single production model on Jetson AGX Thor.
-### Der Router exposes the group name "qwen3.8-flash-next" as public model id
-### and routes every other requested model name (auto, general, coder, ...) to
-### this upstream. Environment overrides follow the group name:
+### Production models on Jetson AGX Thor.
+### Each entry under model_groups exposes its group name as public model id;
+### the requested model name may also be the upstream model id (with or without
+### provider prefix). Unknown names fall back to the first group. The first group
+### alone gates readiness; a missing additional group only degrades the gateway.
+### Environment overrides follow the group name:
 ### QWEN38_FLASH_NEXT_MODEL / QWEN38_FLASH_NEXT_API_BASE / QWEN38_FLASH_NEXT_API_KEY
+### QWEN25_CODER_3B_BASE_MODEL / QWEN25_CODER_3B_BASE_API_BASE / QWEN25_CODER_3B_BASE_API_KEY
 model_groups:
   qwen3.8-flash-next:
     model: "${QWEN38_FLASH_NEXT_MODEL}"
     api_base: "${QWEN38_FLASH_NEXT_API_BASE}"
     api_key: "${QWEN38_FLASH_NEXT_API_KEY}"
+  qwen2.5-coder-3b-base:
+    model: "${QWEN25_CODER_3B_BASE_MODEL}"
+    api_base: "${QWEN25_CODER_3B_BASE_API_BASE}"
+    api_key: "${QWEN25_CODER_3B_BASE_API_KEY}"

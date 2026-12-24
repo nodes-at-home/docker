@@ -13,7 +13,7 @@ import litellm
 import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from litellm import acompletion
+from litellm import acompletion, atext_completion
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -42,8 +42,8 @@ class RouterSettings:
     log_level: str
     request_timeout_sec: int
     stream_request_timeout_sec: int
-    group_name: str
-    target: ModelTarget
+    group_name: str  # default group (first entry in model_groups)
+    targets: dict[str, ModelTarget]
 
 
 class ChatCompletionRequest(BaseModel):
@@ -54,6 +54,19 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = None
     temperature: float | None = None
     chat_template_kwargs: dict[str, Any] | None = None
+    extra_body: dict[str, Any] | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+class CompletionRequest(BaseModel):
+    model: str | None = None
+    prompt: str | list[str] | None = None
+    suffix: str | None = None
+    stream: bool = False
+    max_tokens: int | None = None
+    temperature: float | None = None
+    stop: str | list[str] | None = None
     extra_body: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="allow")
@@ -132,26 +145,31 @@ def load_config() -> RouterSettings:
         raw = yaml.safe_load(f) or {}
 
     groups = raw.get("model_groups", {})
-    if len(groups) != 1:
+    if not groups:
         raise RuntimeError(
-            "litellm_config.yaml must define exactly one entry under model_groups; "
-            "this gateway is a single-model proxy to the production model"
+            "litellm_config.yaml must define at least one entry under model_groups"
         )
 
-    group_name, raw_target = next(iter(groups.items()))
-    # Environment overrides follow the group name:
-    # qwen3.8-flash-next -> QWEN38_FLASH_NEXT_MODEL / _API_BASE / _API_KEY
-    prefix = group_name.upper().replace(".", "").replace("-", "_")
-    target = ModelTarget(
-        os.getenv(f"{prefix}_MODEL", env_expand(str(raw_target.get("model", "")))),
-        os.getenv(f"{prefix}_API_BASE", env_expand(str(raw_target.get("api_base", "")))),
-        os.getenv(f"{prefix}_API_KEY", env_expand(str(raw_target.get("api_key", "sk-local")))),
-    )
-    if not target.model or not target.api_base or "${" in f"{target.model}{target.api_base}":
-        raise RuntimeError(
-            f"model_groups.{group_name} is not fully resolved; check {prefix}_MODEL and "
-            f"{prefix}_API_BASE in the environment or .env"
+    targets: dict[str, ModelTarget] = {}
+    for group_name, raw_target in groups.items():
+        # Environment overrides follow the group name:
+        # qwen3.8-flash-next -> QWEN38_FLASH_NEXT_MODEL / _API_BASE / _API_KEY
+        prefix = group_name.upper().replace(".", "").replace("-", "_")
+        target = ModelTarget(
+            os.getenv(f"{prefix}_MODEL", env_expand(str(raw_target.get("model", "")))),
+            os.getenv(f"{prefix}_API_BASE", env_expand(str(raw_target.get("api_base", "")))),
+            os.getenv(f"{prefix}_API_KEY", env_expand(str(raw_target.get("api_key", "sk-local")))),
         )
+        if not target.model or not target.api_base or "${" in f"{target.model}{target.api_base}":
+            raise RuntimeError(
+                f"model_groups.{group_name} is not fully resolved; check {prefix}_MODEL and "
+                f"{prefix}_API_BASE in the environment or .env"
+            )
+        targets[group_name] = target
+
+    # The first group is the default: unknown model names keep the original
+    # single-model fallback behaviour, and readiness depends only on it.
+    default_group = next(iter(targets))
 
     return RouterSettings(
         app_host=os.getenv("APP_HOST", "0.0.0.0"),
@@ -159,15 +177,15 @@ def load_config() -> RouterSettings:
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         request_timeout_sec=int(os.getenv("REQUEST_TIMEOUT_SEC", "180")),
         stream_request_timeout_sec=int(os.getenv("STREAM_REQUEST_TIMEOUT_SEC", "1800")),
-        group_name=group_name,
-        target=target,
+        group_name=default_group,
+        targets=targets,
     )
 
 
 settings = load_config()
 litellm.drop_params = True
 logger = setup_logger(settings.log_level)
-app = FastAPI(title="LiteLLM Local Router", version="2.0.0")
+app = FastAPI(title="LiteLLM Local Router", version="2.1.0")
 audit_enabled = parse_bool(os.getenv("LLM_AUDIT_LOG", "false"), False)
 audit_path = os.getenv("LLM_AUDIT_LOG_PATH", "/app/logs/llm-requests.jsonl")
 audit_max_chars = int(os.getenv("LLM_AUDIT_LOG_MAX_CHARS", "100000"))
@@ -219,15 +237,18 @@ def log_event(event: str, **fields: Any) -> None:
     logger.info(json.dumps(payload, ensure_ascii=False))
 
 
-def extract_prompt_text(body: ChatCompletionRequest) -> str:
+def extract_prompt_text(body: ChatCompletionRequest | CompletionRequest) -> str:
+    if isinstance(body.prompt, list):
+        return "\n".join(str(part) for part in body.prompt)
     if body.prompt:
         return body.prompt
 
-    if not body.messages:
+    messages = getattr(body, "messages", None)
+    if not messages:
         return ""
 
     chunks: list[str] = []
-    for msg in body.messages:
+    for msg in messages:
         role = str(msg.get("role", ""))
         if role not in {"user", "system", "assistant"}:
             continue
@@ -243,24 +264,32 @@ def extract_prompt_text(body: ChatCompletionRequest) -> str:
     return "\n".join(chunks)
 
 
-def resolve_route(requested_model: str | None) -> str:
-    # Single-model gateway: every requested model name is served by the one
-    # production upstream. We only distinguish the strategies for metrics.
+def resolve_route(requested_model: str | None) -> tuple[str, ModelTarget, str]:
+    # The public model id of a group is its name; the requested name may also be the
+    # upstream model id (with or without provider prefix). Unknown or missing names
+    # fall back to the default group, preserving the single-model gateway behaviour.
     requested = (requested_model or "").strip().lower()
-    canonical = {
-        settings.group_name.lower(),
-        settings.target.model.lower(),
-        settings.target.model.split("/", 1)[-1].lower(),
-    }
-    if requested and requested in canonical:
-        strategy = "explicit"
-    elif requested:
-        strategy = "alias"
-    else:
-        strategy = "default"
+    matched_group: str | None = None
+    for group_name, target in settings.targets.items():
+        canonical = {
+            group_name.lower(),
+            target.model.lower(),
+            target.model.split("/", 1)[-1].lower(),
+        }
+        if requested and requested in canonical:
+            matched_group = group_name
+            break
 
-    ROUTING_DECISIONS_TOTAL.labels(strategy=strategy, decision=settings.group_name).inc()
-    return f"{strategy}:{requested_model or 'none'}"
+    if matched_group is not None:
+        strategy = "explicit"
+        decision = matched_group
+    else:
+        strategy = "alias" if requested else "default"
+        decision = settings.group_name
+
+    ROUTING_DECISIONS_TOTAL.labels(strategy=strategy, decision=decision).inc()
+    group_name = matched_group or settings.group_name
+    return group_name, settings.targets[group_name], f"{strategy}:{requested_model or 'none'}"
 
 
 def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -284,9 +313,8 @@ def clean_upstream_error_message(exc: Exception) -> str:
     return text.strip()
 
 
-async def invoke_upstream(payload: dict[str, Any]) -> Any:
-    target = settings.target
-    MODEL_USAGE_TOTAL.labels(model_group=settings.group_name).inc()
+async def invoke_upstream(payload: dict[str, Any], group_name: str, target: ModelTarget) -> Any:
+    MODEL_USAGE_TOTAL.labels(model_group=group_name).inc()
     # Streaming requests (e.g. Zed context compaction) can keep the upstream socket
     # silent for many minutes during prefill on large prompts; they need a dedicated,
     # much longer read timeout than quick non-streaming calls.
@@ -308,6 +336,22 @@ async def invoke_upstream(payload: dict[str, Any]) -> Any:
         raise ContextWindowError(clean_upstream_error_message(exc)) from exc
 
 
+async def invoke_upstream_completions(
+    payload: dict[str, Any], group_name: str, target: ModelTarget
+) -> Any:
+    MODEL_USAGE_TOTAL.labels(model_group=group_name).inc()
+    try:
+        return await atext_completion(
+            model=target.model,
+            api_base=target.api_base,
+            api_key=target.api_key,
+            timeout=settings.request_timeout_sec,
+            **payload,
+        )
+    except litellm.ContextWindowExceededError as exc:
+        raise ContextWindowError(clean_upstream_error_message(exc)) from exc
+
+
 def response_to_dict(response: Any) -> dict[str, Any]:
     if hasattr(response, "model_dump"):
         return response.model_dump()
@@ -323,35 +367,52 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/readyz")
 async def readyz() -> dict[str, Any]:
-    target = settings.target
-    expected_model = target.model.split("/", 1)[-1]
-    models_url = f"{target.api_base.rstrip('/')}/models"
+    # The default group must be reachable (production model); additional groups are
+    # reported but their absence only degrades the gateway instead of failing it.
+    upstreams: dict[str, str] = {}
+    degraded: list[str] = []
 
     async with httpx.AsyncClient(timeout=5.0) as client:
-        try:
-            response = await client.get(
-                models_url,
-                headers={"Authorization": f"Bearer {target.api_key}"},
-            )
-            response.raise_for_status()
-            available_models = {
-                item.get("id")
-                for item in response.json().get("data", [])
-                if isinstance(item, dict)
-            }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"{settings.group_name} upstream unavailable: {exc}",
-            ) from exc
+        for group_name, target in settings.targets.items():
+            expected_model = target.model.split("/", 1)[-1]
+            models_url = f"{target.api_base.rstrip('/')}/models"
+            try:
+                response = await client.get(
+                    models_url,
+                    headers={"Authorization": f"Bearer {target.api_key}"},
+                )
+                response.raise_for_status()
+                available_models = {
+                    item.get("id")
+                    for item in response.json().get("data", [])
+                    if isinstance(item, dict)
+                }
+            except Exception as exc:
+                if group_name == settings.group_name:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"{group_name} upstream unavailable: {exc}",
+                    ) from exc
+                log_event("readyz_upstream_unavailable", group=group_name, error=str(exc))
+                degraded.append(group_name)
+                continue
 
-    if expected_model not in available_models:
-        raise HTTPException(
-            status_code=503,
-            detail=f"{settings.group_name} upstream does not expose expected model {expected_model}",
-        )
+            if expected_model not in available_models:
+                if group_name == settings.group_name:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"{group_name} upstream does not expose expected model {expected_model}",
+                    )
+                log_event("readyz_model_missing", group=group_name, expected=expected_model)
+                degraded.append(group_name)
+                continue
 
-    return {"status": "ready", "upstreams": {settings.group_name: expected_model}}
+            upstreams[group_name] = expected_model
+
+    result: dict[str, Any] = {"status": "ready", "upstreams": upstreams}
+    if degraded:
+        result["degraded"] = degraded
+    return result
 
 
 @app.get("/metrics")
@@ -359,12 +420,11 @@ async def metrics() -> PlainTextResponse:
     return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
 
 
-async def fetch_upstream_model_info() -> dict[str, Any] | None:
-    cached = MODELS_INFO_CACHE.get(settings.group_name)
+async def fetch_upstream_model_info(group_name: str, target: ModelTarget) -> dict[str, Any] | None:
+    cached = MODELS_INFO_CACHE.get(group_name)
     if cached and time.monotonic() - cached[0] < MODELS_CACHE_TTL_SEC:
         return cached[1]
 
-    target = settings.target
     expected_model = target.model.split("/", 1)[-1]
     models_url = f"{target.api_base.rstrip('/')}/models"
     try:
@@ -373,10 +433,10 @@ async def fetch_upstream_model_info() -> dict[str, Any] | None:
             response.raise_for_status()
             for item in response.json().get("data", []):
                 if isinstance(item, dict) and item.get("id") == expected_model:
-                    MODELS_INFO_CACHE[settings.group_name] = (time.monotonic(), item)
+                    MODELS_INFO_CACHE[group_name] = (time.monotonic(), item)
                     return item
     except Exception as exc:
-        log_event("models_upstream_error", group=settings.group_name, error=str(exc))
+        log_event("models_upstream_error", group=group_name, error=str(exc))
     return None
 
 
@@ -389,16 +449,17 @@ def build_model_entry(exposed_id: str, upstream_info: dict[str, Any] | None) -> 
 
 @app.on_event("startup")
 async def warm_models_cache() -> None:
-    await fetch_upstream_model_info()
+    for group_name, target in settings.targets.items():
+        await fetch_upstream_model_info(group_name, target)
 
 
 @app.get("/v1/models")
 async def v1_models() -> dict[str, Any]:
-    upstream_info = await fetch_upstream_model_info()
-    return {
-        "object": "list",
-        "data": [build_model_entry(settings.group_name, upstream_info)],
-    }
+    data: list[dict[str, Any]] = []
+    for group_name, target in settings.targets.items():
+        upstream_info = await fetch_upstream_model_info(group_name, target)
+        data.append(build_model_entry(group_name, upstream_info))
+    return {"object": "list", "data": data}
 
 
 @app.post("/v1/chat/completions")
@@ -407,6 +468,8 @@ async def chat_completions(request: Request) -> Any:
     started = time.perf_counter()
     status_code = "500"
     routing_reason = "unknown"
+    group_name = settings.group_name
+    target = settings.targets[group_name]
 
     try:
         body_raw = await request.json()
@@ -416,18 +479,18 @@ async def chat_completions(request: Request) -> Any:
         if not prompt_text.strip():
             raise HTTPException(status_code=400, detail="Request must include non-empty messages or prompt")
 
-        routing_reason = resolve_route(body.model)
+        group_name, target, routing_reason = resolve_route(body.model)
         payload = normalize_payload(body.model_dump(exclude_none=True))
         audit_event(
             "request_start",
             request_id=request_id,
             requested_model=body.model,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             request=body_raw,
         )
 
-        upstream_response = await invoke_upstream(payload)
+        upstream_response = await invoke_upstream(payload, group_name, target)
         duration_sec = time.perf_counter() - started
 
         if payload.get("stream", False):
@@ -459,22 +522,22 @@ async def chat_completions(request: Request) -> Any:
                     yield f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
                 finally:
-                    COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=settings.group_name).inc()
-                    ROUTING_DURATION_SECONDS.labels(model_group=settings.group_name, status_code=status_code).observe(
+                    COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+                    ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
                         max(duration_sec, 0.0)
                     )
                     log_event(
                         "request_complete",
                         request_id=request_id,
                         status_code=int(status_code),
-                        model_group=settings.group_name,
+                        model_group=group_name,
                         routing_reason=routing_reason,
                         duration_ms=int((time.perf_counter() - started) * 1000),
                     )
                     audit_event(
                         "request_complete",
                         request_id=request_id,
-                        model_group=settings.group_name,
+                        model_group=group_name,
                         routing_reason=routing_reason,
                         duration_ms=int((time.perf_counter() - started) * 1000),
                         status_code=int(status_code),
@@ -486,21 +549,21 @@ async def chat_completions(request: Request) -> Any:
         response_dict = response_to_dict(upstream_response)
         status_code = "200"
 
-        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=settings.group_name).inc()
-        ROUTING_DURATION_SECONDS.labels(model_group=settings.group_name, status_code=status_code).observe(duration_sec)
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(duration_sec)
 
         log_event(
             "request_complete",
             request_id=request_id,
             status_code=200,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int(duration_sec * 1000),
         )
         audit_event(
             "request_complete",
             request_id=request_id,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int(duration_sec * 1000),
             status_code=200,
@@ -511,8 +574,8 @@ async def chat_completions(request: Request) -> Any:
 
     except ValidationError as exc:
         status_code = "400"
-        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=settings.group_name).inc()
-        ROUTING_DURATION_SECONDS.labels(model_group=settings.group_name, status_code=status_code).observe(
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
             max(time.perf_counter() - started, 0.0)
         )
         log_event("request_validation_error", request_id=request_id, error=str(exc))
@@ -524,14 +587,14 @@ async def chat_completions(request: Request) -> Any:
 
     except ContextWindowError as exc:
         status_code = "413"
-        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=settings.group_name).inc()
-        ROUTING_DURATION_SECONDS.labels(model_group=settings.group_name, status_code=status_code).observe(
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
             max(time.perf_counter() - started, 0.0)
         )
         log_event(
             "request_context_window_exceeded",
             request_id=request_id,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int((time.perf_counter() - started) * 1000),
             error=str(exc),
@@ -539,7 +602,7 @@ async def chat_completions(request: Request) -> Any:
         audit_event(
             "request_failed",
             request_id=request_id,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int((time.perf_counter() - started) * 1000),
             status_code=413,
@@ -558,14 +621,14 @@ async def chat_completions(request: Request) -> Any:
 
     except Exception as exc:
         status_code = "502"
-        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=settings.group_name).inc()
-        ROUTING_DURATION_SECONDS.labels(model_group=settings.group_name, status_code=status_code).observe(
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
             max(time.perf_counter() - started, 0.0)
         )
         log_event(
             "request_failed",
             request_id=request_id,
-            model_group=settings.group_name,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int((time.perf_counter() - started) * 1000),
             error=str(exc),
@@ -573,7 +636,151 @@ async def chat_completions(request: Request) -> Any:
         audit_event(
             "request_failed",
             request_id=request_id,
-            model_group=settings.group_name,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            status_code=502,
+            error=str(exc),
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"Upstream routing failed: {exc}",
+                    "type": "upstream_error",
+                    "code": "gateway_upstream_failed",
+                }
+            },
+        )
+
+
+@app.post("/v1/completions")
+async def completion_completions(request: Request) -> Any:
+    # Text-completion passthrough for completion-only clients (e.g. Zed edit
+    # predictions). Routing works like chat_completions; only non-streaming
+    # requests are supported because edit-prediction clients never stream.
+    request_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    status_code = "500"
+    routing_reason = "unknown"
+    group_name = settings.group_name
+    target = settings.targets[group_name]
+
+    try:
+        body_raw = await request.json()
+        body = CompletionRequest.model_validate(body_raw)
+
+        prompt_text = extract_prompt_text(body)
+        if not prompt_text.strip():
+            raise HTTPException(status_code=400, detail="Request must include non-empty prompt")
+        if body.stream:
+            raise HTTPException(status_code=400, detail="Streaming is not supported on /v1/completions")
+
+        group_name, target, routing_reason = resolve_route(body.model)
+        payload = normalize_payload(body.model_dump(exclude_none=True))
+        audit_event(
+            "request_start",
+            request_id=request_id,
+            requested_model=body.model,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            request=body_raw,
+        )
+
+        upstream_response = await invoke_upstream_completions(payload, group_name, target)
+        duration_sec = time.perf_counter() - started
+
+        response_dict = response_to_dict(upstream_response)
+        status_code = "200"
+
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(duration_sec)
+
+        log_event(
+            "request_complete",
+            request_id=request_id,
+            status_code=200,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int(duration_sec * 1000),
+        )
+        audit_event(
+            "request_complete",
+            request_id=request_id,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int(duration_sec * 1000),
+            status_code=200,
+            response=response_dict,
+        )
+
+        return JSONResponse(content=response_dict, status_code=200)
+
+    except ValidationError as exc:
+        status_code = "400"
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
+            max(time.perf_counter() - started, 0.0)
+        )
+        log_event("request_validation_error", request_id=request_id, error=str(exc))
+        audit_event("request_failed", request_id=request_id, status_code=400, error=str(exc))
+        raise HTTPException(status_code=400, detail="Invalid request body")
+
+    except HTTPException:
+        raise
+
+    except ContextWindowError as exc:
+        status_code = "413"
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
+            max(time.perf_counter() - started, 0.0)
+        )
+        log_event(
+            "request_context_window_exceeded",
+            request_id=request_id,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error=str(exc),
+        )
+        audit_event(
+            "request_failed",
+            request_id=request_id,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            status_code=413,
+            error=str(exc),
+        )
+        return JSONResponse(
+            status_code=413,
+            content={
+                "error": {
+                    "message": f"Context window exceeded: {exc}",
+                    "type": "context_window_error",
+                    "code": "context_window_exceeded",
+                }
+            },
+        )
+
+    except Exception as exc:
+        status_code = "502"
+        COMPLETED_REQUESTS_TOTAL.labels(status_code=status_code, model_group=group_name).inc()
+        ROUTING_DURATION_SECONDS.labels(model_group=group_name, status_code=status_code).observe(
+            max(time.perf_counter() - started, 0.0)
+        )
+        log_event(
+            "request_failed",
+            request_id=request_id,
+            model_group=group_name,
+            routing_reason=routing_reason,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error=str(exc),
+        )
+        audit_event(
+            "request_failed",
+            request_id=request_id,
+            model_group=group_name,
             routing_reason=routing_reason,
             duration_ms=int((time.perf_counter() - started) * 1000),
             status_code=502,

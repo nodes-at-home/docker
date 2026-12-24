@@ -37,6 +37,18 @@ http:
             tls:
                 options: intermediate
 
+        edit-pred-metrics:
+            entryPoints:
+              - 'web_secure'
+            rule: '( Host(`{{ env "PARENT_HOSTNAME" }}`) ) && PathPrefix(`/edit-pred/metrics`)'
+            middlewares:
+              - edit-pred-strip-prefix
+              - pokemonnet
+              # - hsts-header
+            service: edit-pred-metrics
+            tls:
+                options: intermediate
+
         whoami:
             entryPoints:
               - 'web_secure'
@@ -107,6 +119,10 @@ http:
             stripPrefix:
                 prefixes:
                   - '/qwen38-flash-next'
+        edit-pred-strip-prefix:
+            stripPrefix:
+                prefixes:
+                  - '/edit-pred'
 
     services:
         redirect-all:
@@ -117,3 +133,7 @@ http:
             loadBalancer:
                 servers:
                   - url: 'http://vllm_qwen38-flash-next-fp4local:8000'
+        edit-pred-metrics:
+            loadBalancer:
+                servers:
+                  - url: 'http://vllm_edit-pred:8000'

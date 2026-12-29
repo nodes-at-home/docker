@@ -92,8 +92,8 @@ Vor Jetson-spezifischen Arbeiten **zuerst die passenden Skills** unter
   OOM“): Read-only-Sub-Agenten (z. B. via `spawn_agent`) delegieren, der die Skills
   orchestriert: `jetson-diagnostic/scripts/snapshot.sh` und
   `jetson-memory-audit/scripts/audit.sh` als JSON nach `/tmp` schreiben, Urteil nur
-  aus dem JSON; dominieren GUI/Services → `jetson-headless-mode/plan.sh`, dominiert
-  ein Modell-Server → `jetson-inference-mem-tune/recommend.py`. **Read-only:** kein
+  aus dem JSON; dominieren GUI/Services → `jetson-headless-mode/scripts/plan.sh`,
+  dominiert ein Modell-Server → `jetson-inference-mem-tune/scripts/recommend.py`. **Read-only:** kein
   `apply.sh --apply`, keine `/boot`-Edits, keine Service-Neustarts ohne
   Nutzerbestätigung; ein Prozess > 60 % MemTotal → sofort reporten. Report als JSON
   (`sku`, `dominant_consumer`, `recommended_skill`, `estimated_savings_mb`,

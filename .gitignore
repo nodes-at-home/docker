@@ -2,3 +2,6 @@ test/
 proxy/dynamic/test*.yaml
 .vscode/
 __pycache__/
+
+.env
+*/.env
